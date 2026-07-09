@@ -24133,6 +24133,22 @@ fn capture_discovered_source_file_before_parse(
         return;
     }
 
+    if let Some((size_bytes, cap_bytes)) =
+        crate::raw_mirror::capture_skipped_for_size(&source.source_path)
+    {
+        tracing::info!(
+            provider,
+            discovered_provider = %source.provider_slug,
+            role = source.role.as_str(),
+            source_id = %source.origin.source_id,
+            path = %source.source_path.display(),
+            size_bytes,
+            cap_bytes,
+            "skipping raw-mirror capture for oversized source (CASS_RAW_MIRROR_MAX_SOURCE_BYTES)"
+        );
+        return;
+    }
+
     match crate::raw_mirror::capture_source_file(crate::raw_mirror::RawMirrorCaptureInput {
         data_dir,
         provider,
@@ -24293,6 +24309,17 @@ fn capture_scan_root_file_before_parse(
     if should_skip_active_session_source(active_source_filter, &root.origin.source_id, &root.path) {
         return;
     }
+    if let Some((size_bytes, cap_bytes)) = crate::raw_mirror::capture_skipped_for_size(&root.path) {
+        tracing::info!(
+            provider,
+            source_id = %root.origin.source_id,
+            path = %root.path.display(),
+            size_bytes,
+            cap_bytes,
+            "skipping raw-mirror capture for oversized source (CASS_RAW_MIRROR_MAX_SOURCE_BYTES)"
+        );
+        return;
+    }
     match crate::raw_mirror::capture_source_file(crate::raw_mirror::RawMirrorCaptureInput {
         data_dir,
         provider,
@@ -24330,6 +24357,19 @@ fn attach_raw_mirror_capture(data_dir: &Path, conv: &mut NormalizedConversation)
             agent = %conv.agent_slug,
             source_path = %conv.source_path.display(),
             "skipping raw-mirror capture for logical non-file parsed conversation source"
+        );
+        return;
+    }
+
+    if let Some((size_bytes, cap_bytes)) =
+        crate::raw_mirror::capture_skipped_for_size(&conv.source_path)
+    {
+        tracing::debug!(
+            agent = %conv.agent_slug,
+            source_path = %conv.source_path.display(),
+            size_bytes,
+            cap_bytes,
+            "skipping raw-mirror capture for oversized source (CASS_RAW_MIRROR_MAX_SOURCE_BYTES)"
         );
         return;
     }

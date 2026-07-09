@@ -27,6 +27,35 @@ fn raw_mirror_fsync_enabled() -> bool {
         .is_some_and(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
 }
 
+/// Optional cap (in bytes) on the size of source files the raw mirror will
+/// snapshot, read from `CASS_RAW_MIRROR_MAX_SOURCE_BYTES`.
+///
+/// This is a local mitigation for monolithic multi-gigabyte stores (for
+/// example Cursor's global `state.vscdb`) whose mtime changes on every run,
+/// which would otherwise re-capture the whole file into the content-addressed
+/// blob store on every index pass. Unset, `0`, or unparseable values disable
+/// the cap (`None` = unlimited, the exact current behavior).
+pub fn capture_size_cap_bytes() -> Option<u64> {
+    dotenvy::var("CASS_RAW_MIRROR_MAX_SOURCE_BYTES")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+}
+
+/// Returns `Some((file_size, cap))` when a raw-mirror size cap is configured
+/// via `CASS_RAW_MIRROR_MAX_SOURCE_BYTES` and `source_path` exceeds it, so
+/// callers can skip raw-mirror capture for that source.
+///
+/// This is a local mitigation for monolithic multi-gigabyte stores (for
+/// example Cursor's global `state.vscdb`) whose mtime changes on every run.
+/// Returns `None` when no cap is configured (the exact current behavior),
+/// when the file fits under the cap, or when its metadata cannot be read.
+pub fn capture_skipped_for_size(source_path: &Path) -> Option<(u64, u64)> {
+    let cap = capture_size_cap_bytes()?;
+    let size = fs::symlink_metadata(source_path).ok()?.len();
+    if size > cap { Some((size, cap)) } else { None }
+}
+
 #[derive(Debug, Clone)]
 pub struct RawMirrorCaptureInput<'a> {
     pub data_dir: &'a Path,
@@ -1820,6 +1849,110 @@ fn set_private_file_permissions(_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SIZE_CAP_ENV: &str = "CASS_RAW_MIRROR_MAX_SOURCE_BYTES";
+
+    static ENV_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<String>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            if let Some(value) = &self.previous {
+                // SAFETY: test helper restores process env key it changed.
+                unsafe {
+                    std::env::set_var(self.key, value);
+                }
+            } else {
+                // SAFETY: test helper restores process env key it changed.
+                unsafe {
+                    std::env::remove_var(self.key);
+                }
+            }
+        }
+    }
+
+    fn scoped_env(key: &'static str, value: Option<&str>) -> EnvGuard {
+        let lock = ENV_LOCK.lock().expect("env mutation lock");
+        let previous = std::env::var(key).ok();
+        // SAFETY: isolated test mutates a process env var and restores via guard.
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        EnvGuard {
+            key,
+            previous,
+            _lock: lock,
+        }
+    }
+
+    #[test]
+    fn capture_size_cap_unset_means_unlimited() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let source_path = temp.path().join("small-source.jsonl");
+        fs::write(&source_path, b"0123456789abcdef").expect("write source");
+
+        let _guard = scoped_env(SIZE_CAP_ENV, None);
+        assert_eq!(capture_size_cap_bytes(), None);
+        assert_eq!(capture_skipped_for_size(&source_path), None);
+    }
+
+    #[test]
+    fn capture_size_cap_skips_only_oversized_sources() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let source_path = temp.path().join("sized-source.jsonl");
+        fs::write(&source_path, b"0123456789abcdef").expect("write source");
+        let size = fs::symlink_metadata(&source_path).expect("source metadata").len();
+        assert_eq!(size, 16);
+
+        {
+            let _guard = scoped_env(SIZE_CAP_ENV, Some("4"));
+            assert_eq!(capture_size_cap_bytes(), Some(4));
+            assert_eq!(capture_skipped_for_size(&source_path), Some((16, 4)));
+        }
+        {
+            // Exactly at the cap is not oversized.
+            let _guard = scoped_env(SIZE_CAP_ENV, Some("16"));
+            assert_eq!(capture_skipped_for_size(&source_path), None);
+        }
+        {
+            let _guard = scoped_env(SIZE_CAP_ENV, Some("1024"));
+            assert_eq!(capture_size_cap_bytes(), Some(1024));
+            assert_eq!(capture_skipped_for_size(&source_path), None);
+        }
+    }
+
+    #[test]
+    fn capture_size_cap_zero_or_unparseable_means_unlimited() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let source_path = temp.path().join("uncapped-source.jsonl");
+        fs::write(&source_path, b"0123456789abcdef").expect("write source");
+
+        {
+            let _guard = scoped_env(SIZE_CAP_ENV, Some("0"));
+            assert_eq!(capture_size_cap_bytes(), None);
+            assert_eq!(capture_skipped_for_size(&source_path), None);
+        }
+        {
+            let _guard = scoped_env(SIZE_CAP_ENV, Some("not-a-number"));
+            assert_eq!(capture_size_cap_bytes(), None);
+            assert_eq!(capture_skipped_for_size(&source_path), None);
+        }
+        {
+            // Whitespace around the value is trimmed before parsing.
+            let _guard = scoped_env(SIZE_CAP_ENV, Some(" 8 "));
+            assert_eq!(capture_size_cap_bytes(), Some(8));
+            assert_eq!(capture_skipped_for_size(&source_path), Some((16, 8)));
+        }
+    }
 
     #[test]
     fn capture_source_file_writes_doctor_compatible_manifest_idempotently() {
