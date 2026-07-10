@@ -39172,6 +39172,19 @@ fn doctor_raw_mirror_backfill_candidate_receipt(
         return receipt;
     }
 
+    // An oversized source is an intentional policy exclusion, not missing
+    // evidence: doctor must neither report it as repairable nor capture it
+    // under --fix (the cap exists precisely to keep monolithic multi-GB
+    // stores out of the mirror).
+    if let Some((size_bytes, cap_bytes)) = crate::raw_mirror::capture_skipped_for_size(path) {
+        receipt.action = "skipped_oversized_source_by_policy".to_string();
+        receipt.db_projection_only = true;
+        receipt.warnings.push(format!(
+            "source is {size_bytes} bytes, over CASS_RAW_MIRROR_MAX_SOURCE_BYTES={cap_bytes}; raw capture intentionally skipped by size policy"
+        ));
+        return receipt;
+    }
+
     if !apply {
         receipt.action = "would_capture_live_source".to_string();
         return receipt;

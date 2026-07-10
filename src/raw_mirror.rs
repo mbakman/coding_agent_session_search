@@ -868,6 +868,12 @@ pub fn capture_source_file(input: RawMirrorCaptureInput<'_>) -> Result<RawMirror
             input.source_path.display()
         ));
     }
+    // NOTE: the CASS_RAW_MIRROR_MAX_SOURCE_BYTES size cap is enforced at the
+    // four call sites (three indexer captures + the doctor backfill), not
+    // here: an in-function env read would race the env-mutating cap tests and
+    // make every capture test environment-sensitive. Residual risk: a source
+    // that grows past the cap between the call-site stat and this capture is
+    // still copied once (accepted; reviewed as minor).
 
     let root = ensure_raw_mirror_root(input.data_dir)?;
     ensure_private_dir_descendant(&root, &root.join("tmp"))?;
