@@ -7480,7 +7480,36 @@ impl FrankenStorage {
     ///
     /// This only affects cass's local archive database. Source session files on
     /// disk are untouched.
-    pub fn purge_agent_archive_data(&self, agent_slug: &str) -> Result<AgentArchivePurgeResult> {
+    /// Purge one bounded slice of an agent's archive rows.
+    ///
+    /// Memory bound: frankensqlite 0.1.13 funnels writes through a
+    /// per-connection write coordinator that only publishes at connection
+    /// close — intermediate `COMMIT`s neither make batches durable nor
+    /// release page buffers, so the page-buffer pool
+    /// (`FSQLITE_PAGE_BUFFER_MAX`, default 262,144 pages) fills with the
+    /// TOTAL work done on one connection, not per transaction. Each purged
+    /// message fans out to three FK-cascade child deletes (snippets,
+    /// token_usage, message_metrics) at roughly 8 pinned buffers per delete,
+    /// so an unbounded purge exhausts the pool and fails with SQLITE_NOMEM
+    /// ("out of memory"; observed on a 61k-message archive at ~34k cascade
+    /// deletes). Callers with large archives MUST loop:
+    /// step → [`close`](Self::close) → reopen → step, until
+    /// [`AgentArchivePurgeStep::completed`] is true.
+    pub fn purge_agent_archive_data_step(
+        &self,
+        agent_slug: &str,
+    ) -> Result<AgentArchivePurgeStep> {
+        // Messages purged per connection: per-message pinned-buffer cost rises
+        // with table size (btree depth, touched leaf spread); 1,000 messages
+        // keeps a slice around 25k buffers even at the ~25 buffers/message
+        // worst case observed on a populated 240k-row archive, roughly 10% of
+        // the default pool.
+        const PURGE_MAX_MESSAGES_PER_CONNECTION: usize = 1_000;
+        const PURGE_BATCH_MESSAGES: usize = 500;
+        // Conversation rows cascade only to conversation_tags, but the same
+        // pinned-until-close arithmetic applies — keep a per-connection cap.
+        const PURGE_MAX_CONVERSATIONS_PER_CONNECTION: usize = 200;
+
         let normalized = agent_slug.trim().to_ascii_lowercase();
         if normalized.is_empty() {
             return Err(anyhow!("agent slug cannot be empty"));
@@ -7495,61 +7524,130 @@ impl FrankenStorage {
             )
             .optional()?
         else {
-            return Ok(AgentArchivePurgeResult::default());
+            return Ok(AgentArchivePurgeStep {
+                conversations_deleted: 0,
+                messages_deleted: 0,
+                completed: true,
+            });
         };
 
-        let conversations_deleted: i64 = self.conn.query_row_map(
-            "SELECT COUNT(*) FROM conversations WHERE agent_id = ?1",
-            fparams![agent_id],
-            |row| row.get_typed(0),
-        )?;
-        if conversations_deleted == 0 {
-            return Ok(AgentArchivePurgeResult::default());
+        // Every query below must stay index-driven: a JOIN over the whole
+        // messages table (even SELECT ... LIMIT) pins the scanned pages and
+        // exhausts the pool on archives larger than it before a single row is
+        // deleted. Walk conversations one at a time (small table), drain each
+        // conversation's messages through the UNIQUE(conversation_id, idx)
+        // index, and delete the conversation row as soon as it is empty.
+        let mut messages_deleted = 0usize;
+        let mut conversations_deleted = 0usize;
+        while messages_deleted < PURGE_MAX_MESSAGES_PER_CONNECTION
+            && conversations_deleted < PURGE_MAX_CONVERSATIONS_PER_CONNECTION
+        {
+            let Some(conversation_id) = self
+                .conn
+                .query_row_map(
+                    "SELECT id FROM conversations WHERE agent_id = ?1 ORDER BY id LIMIT 1",
+                    fparams![agent_id],
+                    |row| row.get_typed::<i64>(0),
+                )
+                .optional()?
+            else {
+                let mut tx = self.conn.transaction()?;
+                tx.execute_compat(
+                    "DELETE FROM agents
+                     WHERE id = ?1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM conversations WHERE agent_id = ?1
+                       )",
+                    fparams![agent_id],
+                )?;
+                tx.commit()?;
+                return Ok(AgentArchivePurgeStep {
+                    conversations_deleted,
+                    messages_deleted,
+                    completed: true,
+                });
+            };
+
+            loop {
+                if messages_deleted >= PURGE_MAX_MESSAGES_PER_CONNECTION {
+                    return Ok(AgentArchivePurgeStep {
+                        conversations_deleted,
+                        messages_deleted,
+                        completed: false,
+                    });
+                }
+                let limit = PURGE_BATCH_MESSAGES
+                    .min(PURGE_MAX_MESSAGES_PER_CONNECTION - messages_deleted);
+                let ids: Vec<i64> = self.conn.query_map_collect(
+                    &format!(
+                        "SELECT id FROM messages WHERE conversation_id = ?1 LIMIT {limit}"
+                    ),
+                    fparams![conversation_id],
+                    |row| row.get_typed(0),
+                )?;
+                if ids.is_empty() {
+                    break;
+                }
+                let id_list = ids
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let mut tx = self.conn.transaction()?;
+                tx.execute_compat(
+                    &format!("DELETE FROM messages WHERE id IN ({id_list})"),
+                    fparams![],
+                )?;
+                tx.commit()?;
+                messages_deleted += ids.len();
+            }
+
+            let mut tx = self.conn.transaction()?;
+            tx.execute_compat(
+                "DELETE FROM conversation_external_lookup WHERE conversation_id = ?1",
+                fparams![conversation_id],
+            )?;
+            tx.execute_compat(
+                "DELETE FROM conversation_external_tail_lookup WHERE conversation_id = ?1",
+                fparams![conversation_id],
+            )?;
+            tx.execute_compat(
+                "DELETE FROM conversations WHERE id = ?1",
+                fparams![conversation_id],
+            )?;
+            tx.commit()?;
+            conversations_deleted += 1;
         }
 
-        let messages_deleted: i64 = self.conn.query_row_map(
-            "SELECT COUNT(*)
-             FROM messages
-             WHERE conversation_id IN (
-                 SELECT id FROM conversations WHERE agent_id = ?1
-             )",
-            fparams![agent_id],
-            |row| row.get_typed(0),
-        )?;
-
-        let mut tx = self.conn.transaction()?;
-        tx.execute_compat(
-            "DELETE FROM conversation_external_lookup
-             WHERE conversation_id IN (
-                 SELECT id FROM conversations WHERE agent_id = ?1
-             )",
-            fparams![agent_id],
-        )?;
-        tx.execute_compat(
-            "DELETE FROM conversation_external_tail_lookup
-             WHERE conversation_id IN (
-                 SELECT id FROM conversations WHERE agent_id = ?1
-             )",
-            fparams![agent_id],
-        )?;
-        tx.execute_compat(
-            "DELETE FROM conversations WHERE agent_id = ?1",
-            fparams![agent_id],
-        )?;
-        tx.execute_compat(
-            "DELETE FROM agents
-             WHERE id = ?1
-               AND NOT EXISTS (
-                   SELECT 1 FROM conversations WHERE agent_id = ?1
-               )",
-            fparams![agent_id],
-        )?;
-        tx.commit()?;
-
-        Ok(AgentArchivePurgeResult {
-            conversations_deleted: conversations_deleted.max(0) as usize,
-            messages_deleted: messages_deleted.max(0) as usize,
+        Ok(AgentArchivePurgeStep {
+            conversations_deleted,
+            messages_deleted,
+            completed: false,
         })
+    }
+
+    /// Purge everything an agent has in the archive on a single connection.
+    ///
+    /// Convenience wrapper over [`purge_agent_archive_data_step`] for small
+    /// archives and tests. Large archives must use the step API with a
+    /// close/reopen loop (see the step docs for the frankensqlite
+    /// per-connection memory bound); this wrapper keeps one connection and
+    /// therefore inherits the pool ceiling.
+    pub fn purge_agent_archive_data(&self, agent_slug: &str) -> Result<AgentArchivePurgeResult> {
+        let mut total = AgentArchivePurgeResult::default();
+        loop {
+            let step = self.purge_agent_archive_data_step(agent_slug)?;
+            total.conversations_deleted += step.conversations_deleted;
+            total.messages_deleted += step.messages_deleted;
+            if step.completed {
+                return Ok(total);
+            }
+            if step.conversations_deleted == 0 && step.messages_deleted == 0 {
+                return Err(anyhow!(
+                    "agent archive purge made no progress for '{agent_slug}'"
+                ));
+            }
+        }
     }
 
     /// `cass forget` (#292 ask #2): prune an already-indexed subset of
@@ -15969,6 +16067,17 @@ pub struct DailyStatsRebuildResult {
 pub struct AgentArchivePurgeResult {
     pub conversations_deleted: usize,
     pub messages_deleted: usize,
+}
+
+/// One bounded slice of an agent archive purge (see
+/// [`FrankenStorage::purge_agent_archive_data_step`]). `completed` is false
+/// while archive rows remain; the caller must close the storage, reopen, and
+/// call the step again to continue within the engine's per-connection memory
+/// bound.
+pub struct AgentArchivePurgeStep {
+    pub conversations_deleted: usize,
+    pub messages_deleted: usize,
+    pub completed: bool,
 }
 
 /// Result of a `cass forget` source-glob prune (#292 ask #2). On a dry run the

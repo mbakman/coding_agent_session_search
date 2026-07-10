@@ -98039,27 +98039,50 @@ fn purge_excluded_agent_archive_data(
 
     let data_dir = archive_data_dir_for_agents_command(cli);
     let archive_agent_slug = archive_agent_slug_for_exclusion(agent);
-    let storage = match FrankenStorage::open(&db_path) {
-        Ok(storage) => storage,
-        Err(err) => {
-            tracing::warn!(
-                db_path = %db_path.display(),
-                error = %err,
-                "skipping excluded-agent archive purge because the local archive could not be opened"
-            );
-            return Ok(AgentArchivePurgeResult::default());
-        }
+    let purge_cli_error = |e: anyhow::Error| CliError {
+        code: 5,
+        kind: CliErrorKind::ArchivePurge.kind_str(),
+        message: format!("Failed to purge indexed data for '{archive_agent_slug}': {e}"),
+        hint: Some("The exclusion was still saved; run 'cass index --full' after fixing the archive if needed".into()),
+        retryable: false,
     };
 
-    let purge = storage
-        .purge_agent_archive_data(&archive_agent_slug)
-        .map_err(|e| CliError {
-            code: 5,
-            kind: CliErrorKind::ArchivePurge.kind_str(),
-            message: format!("Failed to purge indexed data for '{archive_agent_slug}': {e}"),
-            hint: Some("The exclusion was still saved; run 'cass index --full' after fixing the archive if needed".into()),
-            retryable: false,
-        })?;
+    // Purge in bounded slices, closing and reopening the storage between
+    // slices: frankensqlite publishes a connection's writes only at close, so
+    // one connection must not carry more than one slice of delete work (see
+    // purge_agent_archive_data_step). The close also makes each slice durable
+    // before the next begins.
+    let mut purge = AgentArchivePurgeResult::default();
+    let storage = loop {
+        let storage = match FrankenStorage::open(&db_path) {
+            Ok(storage) => storage,
+            Err(err) => {
+                if purge.conversations_deleted == 0 && purge.messages_deleted == 0 {
+                    tracing::warn!(
+                        db_path = %db_path.display(),
+                        error = %err,
+                        "skipping excluded-agent archive purge because the local archive could not be opened"
+                    );
+                    return Ok(AgentArchivePurgeResult::default());
+                }
+                return Err(purge_cli_error(err));
+            }
+        };
+        let step = storage
+            .purge_agent_archive_data_step(&archive_agent_slug)
+            .map_err(purge_cli_error)?;
+        purge.conversations_deleted += step.conversations_deleted;
+        purge.messages_deleted += step.messages_deleted;
+        if step.completed {
+            break storage;
+        }
+        if step.conversations_deleted == 0 && step.messages_deleted == 0 {
+            return Err(purge_cli_error(anyhow::anyhow!(
+                "archive purge made no progress"
+            )));
+        }
+        storage.close().map_err(purge_cli_error)?;
+    };
     if purge.conversations_deleted == 0 {
         return Ok(purge);
     }
